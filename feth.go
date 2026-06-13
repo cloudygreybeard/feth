@@ -26,6 +26,9 @@ type Interface struct {
 	ndrvFD int // NDRV socket for sending packets
 	bpfFD  int // BPF device for receiving packets
 
+	readBuf  []byte   // persistent BPF read buffer (allocated once)
+	pktQueue [][]byte // buffered frames from multi-packet BPF reads
+
 	mu     sync.Mutex
 	closed bool
 }

@@ -6,6 +6,7 @@ package feth
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/types.h>
+#include <sys/sysctl.h>
 #include <net/if.h>
 #include <net/bpf.h>
 #include <net/ndrv.h>
@@ -39,6 +40,17 @@ struct if_fake_request {
 // Helper to get last error
 static int get_errno(void) {
     return errno;
+}
+
+// Force feth to use legacy (synchronous) output mode. The kernel's default
+// TXSTART mode enqueues frames and relies on a worker thread to drain them,
+// which can fail to deliver promptly. Legacy mode calls feth_output directly
+// from dlil_output, providing deterministic frame delivery.
+// Must be called before interface creation (sysctl is read at attach time).
+static int set_feth_legacy_mode(void) {
+    int val = 0;
+    size_t len = sizeof(val);
+    return sysctlbyname("net.link.fake.txstart", NULL, NULL, &val, len);
 }
 
 // Create an feth interface using AF_INET socket (like ifconfig does)
@@ -91,7 +103,7 @@ static int create_ndrv_socket(void) {
     return socket(AF_NDRV, SOCK_RAW, 0);
 }
 
-// Bind NDRV socket to interface
+// Bind and connect NDRV socket to interface for raw frame I/O.
 static int bind_ndrv(int sockfd, const char *name) {
     struct sockaddr_ndrv addr;
     memset(&addr, 0, sizeof(addr));
@@ -131,7 +143,10 @@ static int open_bpf(void) {
     return -1;
 }
 
-// Configure BPF device for feth use
+// Configure BPF device on the peer interface (matching ZeroTier's proven
+// architecture). BIOCSSEESENT=0 means we only see frames received by the
+// peer, which are frames the primary sent out (host-originated traffic).
+// Our own NDRV writes go out of the peer and are not echoed back.
 static int configure_bpf(int bpf_fd, const char *ifname) {
     int enable = 1;
     int disable = 0;
@@ -141,7 +156,7 @@ static int configure_bpf(int bpf_fd, const char *ifname) {
     memset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
 
-    // Set buffer length
+    // Set buffer length (must be set before BIOCSETIF)
     if (ioctl(bpf_fd, BIOCSBLEN, &buflen) < 0) {
         return -1;
     }
@@ -151,7 +166,8 @@ static int configure_bpf(int bpf_fd, const char *ifname) {
         return -1;
     }
 
-    // Don't see our own sent packets
+    // Do NOT see sent packets. NDRV writes are outbound on this interface;
+    // we only want frames received from the peered primary.
     if (ioctl(bpf_fd, BIOCSSEESENT, &disable) < 0) {
         return -1;
     }
@@ -168,6 +184,14 @@ static int configure_bpf(int bpf_fd, const char *ifname) {
 
     // Promiscuous mode
     if (ioctl(bpf_fd, BIOCPROMISC, NULL) < 0) {
+        return -1;
+    }
+
+    // Set read timeout (100ms) so reads return periodically for shutdown checks
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 100000;  // 100ms
+    if (ioctl(bpf_fd, BIOCSRTIMEOUT, &tv) < 0) {
         return -1;
     }
 
@@ -234,6 +258,8 @@ const (
 )
 
 func newFeth(name, peerName string) (*Interface, error) {
+	C.set_feth_legacy_mode()
+
 	// Default names if not specified
 	if name == "" {
 		name = "feth"
@@ -249,63 +275,71 @@ func newFeth(name, peerName string) (*Interface, error) {
 	}
 	defer syscall.Close(mgmtFD)
 
-	// Create primary feth interface
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
+	// Following ZeroTier's proven creation order: peer first, then primary.
+	// usleep between kernel operations ensures interface state settles.
 
-	if C.create_feth(C.int(mgmtFD), cName) < 0 {
-		return nil, fmt.Errorf("failed to create primary feth interface: %w", syscall.Errno(C.get_errno()))
-	}
-	name = C.GoString(cName)
-
-	// Create peer feth interface
+	// Create peer (I/O) interface first
 	cPeerName := C.CString(peerName)
 	defer C.free(unsafe.Pointer(cPeerName))
 
 	if C.create_feth(C.int(mgmtFD), cPeerName) < 0 {
-		C.destroy_feth(C.int(mgmtFD), cName)
 		return nil, fmt.Errorf("failed to create peer feth interface: %w", syscall.Errno(C.get_errno()))
 	}
 	peerName = C.GoString(cPeerName)
+	C.usleep(10)
 
-	// Peer the interfaces together
-	if C.peer_feth(C.int(mgmtFD), cName, cPeerName) < 0 {
+	// Create primary (host-visible) interface second
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+
+	if C.create_feth(C.int(mgmtFD), cName) < 0 {
 		C.destroy_feth(C.int(mgmtFD), cPeerName)
+		return nil, fmt.Errorf("failed to create primary feth interface: %w", syscall.Errno(C.get_errno()))
+	}
+	name = C.GoString(cName)
+	C.usleep(10)
+
+	// Peer them: the peer issues the peering command referencing the primary.
+	if C.peer_feth(C.int(mgmtFD), cPeerName, cName) < 0 {
 		C.destroy_feth(C.int(mgmtFD), cName)
+		C.destroy_feth(C.int(mgmtFD), cPeerName)
 		return nil, fmt.Errorf("failed to peer feth interfaces: %w", syscall.Errno(C.get_errno()))
 	}
+	C.usleep(10)
 
-	// Create NDRV socket for packet I/O
+	// Create NDRV socket bound to the peer (for injecting frames that
+	// cross the peering link to the primary).
 	ndrvFD := int(C.create_ndrv_socket())
 	if ndrvFD < 0 {
-		C.destroy_feth(C.int(mgmtFD), cPeerName)
 		C.destroy_feth(C.int(mgmtFD), cName)
+		C.destroy_feth(C.int(mgmtFD), cPeerName)
 		return nil, fmt.Errorf("failed to create NDRV socket: %w", syscall.Errno(C.get_errno()))
 	}
 
-	// Bind NDRV socket to peer interface (for sending)
 	if C.bind_ndrv(C.int(ndrvFD), cPeerName) < 0 {
 		syscall.Close(ndrvFD)
-		C.destroy_feth(C.int(mgmtFD), cPeerName)
 		C.destroy_feth(C.int(mgmtFD), cName)
+		C.destroy_feth(C.int(mgmtFD), cPeerName)
 		return nil, fmt.Errorf("failed to bind NDRV socket: %w", syscall.Errno(C.get_errno()))
 	}
 
-	// Open BPF device (for receiving)
+	// Open BPF on the peer interface. With BIOCSSEESENT=0, BPF only sees
+	// frames received by the peer (i.e., host-originated traffic from the
+	// primary crossing the peering link). Our NDRV writes, which are
+	// outbound on the peer, are not echoed back.
 	bpfFD := int(C.open_bpf())
 	if bpfFD < 0 {
 		syscall.Close(ndrvFD)
-		C.destroy_feth(C.int(mgmtFD), cPeerName)
 		C.destroy_feth(C.int(mgmtFD), cName)
+		C.destroy_feth(C.int(mgmtFD), cPeerName)
 		return nil, fmt.Errorf("failed to open BPF device: %w", syscall.Errno(C.get_errno()))
 	}
 
-	// Configure BPF for peer interface
 	if C.configure_bpf(C.int(bpfFD), cPeerName) < 0 {
 		syscall.Close(bpfFD)
 		syscall.Close(ndrvFD)
-		C.destroy_feth(C.int(mgmtFD), cPeerName)
 		C.destroy_feth(C.int(mgmtFD), cName)
+		C.destroy_feth(C.int(mgmtFD), cPeerName)
 		return nil, fmt.Errorf("failed to configure BPF: %w", syscall.Errno(C.get_errno()))
 	}
 
@@ -314,6 +348,7 @@ func newFeth(name, peerName string) (*Interface, error) {
 		peerName: peerName,
 		ndrvFD:   ndrvFD,
 		bpfFD:    bpfFD,
+		readBuf:  make([]byte, bpfReadBufSize),
 	}, nil
 }
 
@@ -325,54 +360,75 @@ func (i *Interface) send(buf []byte) (int, error) {
 	return n, nil
 }
 
-// BPF header offsets (macOS 64-bit)
-// Note: BPF can return multiple packets per read; currently only the first
-// packet is processed. This is sufficient for low-traffic scenarios.
+// BPF header layout (macOS uses 32-bit timeval in BPF, even on 64-bit):
 //
 //	struct bpf_hdr {
-//	    struct timeval bh_tstamp;  // 16 bytes on 64-bit
-//	    u_int          bh_caplen;  // 4 bytes - captured length
-//	    u_int          bh_datalen; // 4 bytes - original length
-//	    u_short        bh_hdrlen;  // 2 bytes - header length (includes padding)
+//	    struct timeval32 bh_tstamp;  // 8 bytes
+//	    bpf_u_int32     bh_caplen;  // 4 bytes - captured length
+//	    bpf_u_int32     bh_datalen; // 4 bytes - original length
+//	    u_short         bh_hdrlen;  // 2 bytes - header length (includes padding)
 //	};
 const (
-	bpfTstampSize  = 16
-	bpfCaplenOff   = bpfTstampSize
-	bpfDatalenOff  = bpfTstampSize + 4
-	bpfHdrlenOff   = bpfTstampSize + 8
-	bpfMinHdrSize  = bpfTstampSize + 10
-	bpfReadBufSize = 131072 // Match BPF buffer size
+	bpfCaplenOff   = 8  // offset of bh_caplen
+	bpfHdrlenOff   = 16 // offset of bh_hdrlen
+	bpfMinHdrSize  = 18
+	bpfReadBufSize = 131072
+	bpfWordAlign   = 4 // BPF_ALIGNMENT on macOS
 )
 
+func bpfAlign(n int) int {
+	return (n + bpfWordAlign - 1) &^ (bpfWordAlign - 1)
+}
+
 func (i *Interface) recv(buf []byte) (int, error) {
-	// Read from BPF - may contain multiple packets with headers
-	readBuf := make([]byte, bpfReadBufSize)
-	n, err := syscall.Read(i.bpfFD, readBuf)
+	// If we have queued packets from a previous BPF read, return the next one.
+	if len(i.pktQueue) > 0 {
+		pkt := i.pktQueue[0]
+		i.pktQueue = i.pktQueue[1:]
+		n := copy(buf, pkt)
+		return n, nil
+	}
+
+	// Read from BPF - may contain multiple concatenated frames.
+	n, err := syscall.Read(i.bpfFD, i.readBuf)
 	if err != nil {
+		if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK || err == syscall.EINTR {
+			return 0, nil
+		}
 		return 0, err
 	}
+
 	if n < bpfMinHdrSize {
-		return 0, nil // No complete packet
+		return 0, nil
 	}
 
-	// Parse BPF header to find packet data
-	// bh_hdrlen is at offset 26 (16 + 4 + 4 + 2 for alignment)
-	// Actually, we need to read bh_hdrlen to know where data starts
-	hdrLen := int(readBuf[bpfHdrlenOff]) | int(readBuf[bpfHdrlenOff+1])<<8
-	capLen := int(readBuf[bpfCaplenOff]) | int(readBuf[bpfCaplenOff+1])<<8 |
-		int(readBuf[bpfCaplenOff+2])<<16 | int(readBuf[bpfCaplenOff+3])<<24
+	// Parse all packets in the BPF buffer.
+	offset := 0
+	for offset+bpfMinHdrSize <= n {
+		hdrLen := int(i.readBuf[offset+bpfHdrlenOff]) | int(i.readBuf[offset+bpfHdrlenOff+1])<<8
+		capLen := int(i.readBuf[offset+bpfCaplenOff]) | int(i.readBuf[offset+bpfCaplenOff+1])<<8 |
+			int(i.readBuf[offset+bpfCaplenOff+2])<<16 | int(i.readBuf[offset+bpfCaplenOff+3])<<24
 
-	if hdrLen > n || hdrLen+capLen > n {
-		return 0, nil // Incomplete packet
+		if hdrLen == 0 || offset+hdrLen+capLen > n {
+			break
+		}
+
+		pkt := make([]byte, capLen)
+		copy(pkt, i.readBuf[offset+hdrLen:offset+hdrLen+capLen])
+		i.pktQueue = append(i.pktQueue, pkt)
+
+		offset += bpfAlign(hdrLen + capLen)
 	}
 
-	// Copy packet data (skip BPF header)
-	if capLen > len(buf) {
-		capLen = len(buf)
+	if len(i.pktQueue) == 0 {
+		return 0, nil
 	}
-	copy(buf, readBuf[hdrLen:hdrLen+capLen])
 
-	return capLen, nil
+	// Return the first queued packet.
+	pkt := i.pktQueue[0]
+	i.pktQueue = i.pktQueue[1:]
+	nc := copy(buf, pkt)
+	return nc, nil
 }
 
 func (i *Interface) setState(up bool) error {
@@ -382,17 +438,23 @@ func (i *Interface) setState(up bool) error {
 	}
 	defer syscall.Close(mgmtFD)
 
-	cName := C.CString(i.name)
-	defer C.free(unsafe.Pointer(cName))
-
 	upInt := 0
 	if up {
 		upInt = 1
 	}
 
+	cName := C.CString(i.name)
+	defer C.free(unsafe.Pointer(cName))
 	if C.set_if_flags(C.int(mgmtFD), cName, C.int(upInt)) < 0 {
-		return fmt.Errorf("failed to set interface state: %w", syscall.Errno(C.get_errno()))
+		return fmt.Errorf("failed to set primary interface state: %w", syscall.Errno(C.get_errno()))
 	}
+
+	cPeerName := C.CString(i.peerName)
+	defer C.free(unsafe.Pointer(cPeerName))
+	if C.set_if_flags(C.int(mgmtFD), cPeerName, C.int(upInt)) < 0 {
+		return fmt.Errorf("failed to set peer interface state: %w", syscall.Errno(C.get_errno()))
+	}
+
 	return nil
 }
 
@@ -446,6 +508,9 @@ func (i *Interface) setNonBlocking(nonblocking bool) error {
 
 func (i *Interface) destroy() error {
 	var errs []error
+
+	// Set non-blocking to interrupt any pending Read
+	i.setNonBlocking(true)
 
 	// Close BPF
 	if err := syscall.Close(i.bpfFD); err != nil {
